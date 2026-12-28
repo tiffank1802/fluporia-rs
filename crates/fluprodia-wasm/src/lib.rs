@@ -26,6 +26,11 @@
 //! });
 //! ```
 //!
+//! Multi-word methods/functions carry explicit
+//! `#[wasm_bindgen(js_name = camelCase)]` attributes so the JS names
+//! below do not depend on wasm-bindgen's default name conversion
+//! (which keeps the Rust `snake_case` names in the generated `.d.ts`).
+//!
 //! See `examples/web/index.html` in the repository root for a complete
 //! page and `crates/fluprodia-wasm/README.md` for build instructions
 //! (`wasm-pack build --target web`).
@@ -338,6 +343,7 @@ impl FluprodiaDiagram {
     }
 
     /// Backend name as stored in the JSON META (e.g. `"HEOS"`).
+    #[wasm_bindgen(js_name = backendName)]
     pub fn backend_name(&self) -> String {
         self.data.backend.clone()
     }
@@ -351,6 +357,7 @@ impl FluprodiaDiagram {
     /// Change display units from a plain object
     /// (`{p: "bar", T: "°C"}`); unknown keys are skipped (Python
     /// behaviour). Returns the skipped keys.
+    #[wasm_bindgen(js_name = setUnits)]
     pub fn set_units(&mut self, units: JsValue) -> std::result::Result<Vec<String>, JsValue> {
         let map: BTreeMap<String, String> =
             serde_wasm_bindgen::from_value(units).map_err(err_string)?;
@@ -362,6 +369,7 @@ impl FluprodiaDiagram {
     }
 
     /// Number of isoline curves per kind, as a plain object.
+    #[wasm_bindgen(js_name = isolineCounts)]
     pub fn isoline_counts(&self) -> std::result::Result<JsValue, JsValue> {
         serde_wasm_bindgen::to_value(&self.isoline_counts_pure()).map_err(err_string)
     }
@@ -373,6 +381,7 @@ impl FluprodiaDiagram {
     }
 
     /// Serialise the current data back to Python-compatible JSON.
+    #[wasm_bindgen(js_name = toJson)]
     pub fn to_json(&self) -> String {
         diagram_data_to_json(&self.data)
     }
@@ -381,6 +390,7 @@ impl FluprodiaDiagram {
     /// (`{p: [...], T: [...], Q: [...]}`), replacing the current data.
     /// Passing `null`/`undefined` restores the isolines exactly as
     /// stored in the JSON.
+    #[wasm_bindgen(js_name = calcIsolines)]
     pub fn calc_isolines(&mut self, spec: JsValue) -> std::result::Result<(), JsValue> {
         let spec_map: Option<BTreeMap<String, Vec<f64>>> = if spec.is_undefined() || spec.is_null()
         {
@@ -392,6 +402,7 @@ impl FluprodiaDiagram {
     }
 
     /// Render the diagram to an SVG string.
+    #[wasm_bindgen(js_name = renderSvg)]
     pub fn render_svg(&self, options: JsValue) -> std::result::Result<String, JsValue> {
         let opts = JsRenderOptions::from_js_value(options)?;
         self.render_svg_pure(&opts).map_err(err_string)
@@ -407,6 +418,7 @@ impl FluprodiaDiagram {
     /// Draw the diagram directly onto an HTML canvas element by id
     /// (wasm32 only). The canvas element's `width`/`height`
     /// attributes define the output size.
+    #[wasm_bindgen(js_name = drawToCanvas)]
     pub fn draw_to_canvas(
         &self,
         canvas_id: &str,
@@ -438,7 +450,7 @@ pub fn version() -> String {
 }
 
 /// Supported diagram type names (`Ts`, `hs`, `logph`, `Th`, `plogv`).
-#[wasm_bindgen]
+#[wasm_bindgen(js_name = supportedDiagramTypes)]
 pub fn supported_diagram_types() -> Vec<String> {
     DiagramType::ALL
         .iter()
@@ -447,7 +459,7 @@ pub fn supported_diagram_types() -> Vec<String> {
 }
 
 /// One-shot helper: load diagram JSON and draw it to a canvas.
-#[wasm_bindgen]
+#[wasm_bindgen(js_name = drawJsonToCanvas)]
 pub fn draw_json_to_canvas(
     canvas_id: &str,
     json: &str,
@@ -458,7 +470,7 @@ pub fn draw_json_to_canvas(
 }
 
 /// One-shot helper: load diagram JSON and render it to an SVG string.
-#[wasm_bindgen]
+#[wasm_bindgen(js_name = diagramJsonToSvg)]
 pub fn diagram_json_to_svg(json: &str, options: JsValue) -> std::result::Result<String, JsValue> {
     let diagram = FluprodiaDiagram::from_json_pure(json).map_err(err_string)?;
     diagram.render_svg(options)
