@@ -12,10 +12,10 @@
 //!   through the chart) and drawn in a dedicated pass — SVG
 //!   `<text transform="rotate(...)">` injection for `render_svg`,
 //!   direct `CanvasRenderingContext2d` calls for `render_to_canvas`;
-//! - every isoline label gets a knockout halo in the background
-//!   colour (SVG `paint-order="stroke"`, or a filled rect + text on
-//!   canvas) so no curve crosses the text, mirroring matplotlib's
-//!   `bbox` effect;
+//! - isoline labels sit **on** their isoline with a real geometric
+//!   gap cut into that isoline's own polyline (pixel arc-length
+//!   interval around the anchor, interpolated endpoints) — other
+//!   isolines crossing nearby are never erased;
 //! - dashed styles are realised by splitting polylines into dash
 //!   sub-segments in normalised axis space (plotters has no dash API);
 //! - LaTeX unit strings (`$\frac{…}{…}$`) are off by default
@@ -102,7 +102,7 @@ impl Theme {
         }
     }
 
-    /// Background as CSS hex (label halos, SVG injection).
+    /// Background as CSS hex (SVG injection, canvas backdrop).
     pub fn background_css(self) -> &'static str {
         match self {
             Theme::Dark => "#000000",
@@ -361,15 +361,15 @@ fn denorm(u: f64, min: f64, max: f64, scale: AxisScale) -> f64 {
 /// Solid styles return the polyline unchanged (as a single run).
 /// Points whose normalised coordinates are invalid (non-positive on a
 /// log axis, non-finite) break the run.
-fn dash_runs(
+/// Normalised coordinates of data points (`None` where a point is
+/// non-finite or invalid on a log axis — such points break runs).
+fn norm_points(
     points: &[(f64, f64)],
     limits: &AxisLimits,
     x_scale: AxisScale,
     y_scale: AxisScale,
-    pattern: Option<&[f64]>,
-) -> Vec<Vec<(f64, f64)>> {
-    // Normalised points (None breaks runs).
-    let normed: Vec<Option<(f64, f64)>> = points
+) -> Vec<Option<(f64, f64)>> {
+    points
         .iter()
         .map(|&(x, y)| {
             if !x.is_finite() || !y.is_finite() {
@@ -383,28 +383,19 @@ fn dash_runs(
                 _ => None,
             }
         })
-        .collect();
+        .collect()
+}
 
-    let to_data = |(u, v): (f64, f64)| {
-        (
-            denorm(u, limits.x_min, limits.x_max, x_scale),
-            denorm(v, limits.y_min, limits.y_max, y_scale),
-        )
-    };
-
+/// Split normalised points into continuous runs (dropping singletons).
+fn continuous_runs(normed: &[Option<(f64, f64)>]) -> Vec<Vec<(f64, f64)>> {
     let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
-    let pattern: &[f64] = pattern.unwrap_or(&[]);
-    let solid = pattern.is_empty();
-
-    // Continuous runs of valid points first.
-    let mut continuous: Vec<Vec<(f64, f64)>> = Vec::new();
     let mut current: Vec<(f64, f64)> = Vec::new();
-    for p in &normed {
+    for p in normed {
         match p {
             Some(pt) => current.push(*pt),
             None => {
                 if current.len() >= 2 {
-                    continuous.push(std::mem::take(&mut current));
+                    runs.push(std::mem::take(&mut current));
                 } else {
                     current.clear();
                 }
@@ -412,57 +403,272 @@ fn dash_runs(
         }
     }
     if current.len() >= 2 {
-        continuous.push(current);
-    }
-
-    if solid {
-        return continuous
-            .into_iter()
-            .map(|run| run.into_iter().map(to_data).collect())
-            .collect();
-    }
-
-    for run in continuous {
-        let mut dash_run: Vec<(f64, f64)> = Vec::new();
-        let mut pattern_idx = 0usize;
-        let mut remaining = pattern[0];
-        let mut drawing = true;
-        for segment in run.windows(2) {
-            let (a, b) = (segment[0], segment[1]);
-            let seg_len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
-            if seg_len == 0.0 {
-                continue;
-            }
-            let dir = ((b.0 - a.0) / seg_len, (b.1 - a.1) / seg_len);
-            let mut done = 0.0f64;
-            while done < seg_len {
-                let step = remaining.min(seg_len - done);
-                let p0 = (a.0 + dir.0 * done, a.1 + dir.1 * done);
-                let p1 = (a.0 + dir.0 * (done + step), a.1 + dir.1 * (done + step));
-                if drawing {
-                    if dash_run.is_empty() {
-                        dash_run.push(p0);
-                    }
-                    dash_run.push(p1);
-                }
-                done += step;
-                remaining -= step;
-                if remaining <= 1e-12 {
-                    pattern_idx = (pattern_idx + 1) % pattern.len();
-                    remaining = pattern[pattern_idx];
-                    drawing = !drawing;
-                    if !drawing && dash_run.len() >= 2 {
-                        runs.push(dash_run.clone().into_iter().map(to_data).collect());
-                        dash_run.clear();
-                    }
-                }
-            }
-        }
-        if dash_run.len() >= 2 {
-            runs.push(dash_run.into_iter().map(to_data).collect());
-        }
+        runs.push(current);
     }
     runs
+}
+
+/// Split one normalised polyline into dash sub-polylines.
+/// `None`/empty pattern = solid (returned unchanged).
+fn dash_split(run: &[(f64, f64)], pattern: Option<&[f64]>) -> Vec<Vec<(f64, f64)>> {
+    let pattern: &[f64] = pattern.unwrap_or(&[]);
+    if pattern.is_empty() {
+        return vec![run.to_vec()];
+    }
+    let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut dash_run: Vec<(f64, f64)> = Vec::new();
+    let mut pattern_idx = 0usize;
+    let mut remaining = pattern[0];
+    let mut drawing = true;
+    for segment in run.windows(2) {
+        let (a, b) = (segment[0], segment[1]);
+        let seg_len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        if seg_len == 0.0 {
+            continue;
+        }
+        let dir = ((b.0 - a.0) / seg_len, (b.1 - a.1) / seg_len);
+        let mut done = 0.0f64;
+        while done < seg_len {
+            let step = remaining.min(seg_len - done);
+            let p0 = (a.0 + dir.0 * done, a.1 + dir.1 * done);
+            let p1 = (a.0 + dir.0 * (done + step), a.1 + dir.1 * (done + step));
+            if drawing {
+                if dash_run.is_empty() {
+                    dash_run.push(p0);
+                }
+                dash_run.push(p1);
+            }
+            done += step;
+            remaining -= step;
+            if remaining <= 1e-12 {
+                pattern_idx = (pattern_idx + 1) % pattern.len();
+                remaining = pattern[pattern_idx];
+                drawing = !drawing;
+                if !drawing && dash_run.len() >= 2 {
+                    runs.push(std::mem::take(&mut dash_run));
+                }
+            }
+        }
+    }
+    if dash_run.len() >= 2 {
+        runs.push(dash_run);
+    }
+    runs
+}
+
+fn dash_runs(
+    points: &[(f64, f64)],
+    limits: &AxisLimits,
+    x_scale: AxisScale,
+    y_scale: AxisScale,
+    pattern: Option<&[f64]>,
+) -> Vec<Vec<(f64, f64)>> {
+    let normed = norm_points(points, limits, x_scale, y_scale);
+    let to_data = |(u, v): (f64, f64)| {
+        (
+            denorm(u, limits.x_min, limits.x_max, x_scale),
+            denorm(v, limits.y_min, limits.y_max, y_scale),
+        )
+    };
+    continuous_runs(&normed)
+        .iter()
+        .flat_map(|run| dash_split(run, pattern))
+        .map(|run| run.into_iter().map(to_data).collect())
+        .collect()
+}
+
+// ---------------------------------------------------------------------
+// Geometric label gaps (inline interruption of the label's own line)
+// ---------------------------------------------------------------------
+
+/// Pixel-space segment length of a normalised segment.
+fn seg_len_px(a: (f64, f64), b: (f64, f64), w: f64, h: f64) -> f64 {
+    let dx = (b.0 - a.0) * w;
+    let dy = (b.1 - a.1) * h;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Cumulative pixel arc length at each vertex of a normalised run
+/// (first entry 0, last = total length in pixels).
+fn cumlen_px(run: &[(f64, f64)], w: f64, h: f64) -> Vec<f64> {
+    let mut cum = vec![0.0f64];
+    for seg in run.windows(2) {
+        let next = cum.last().copied().unwrap_or(0.0) + seg_len_px(seg[0], seg[1], w, h);
+        cum.push(next);
+    }
+    cum
+}
+
+/// Point on a normalised run at pixel arc length `s` (clamped),
+/// linearly interpolated inside its segment.
+fn point_at_s_px(run: &[(f64, f64)], cumlen: &[f64], s: f64, _w: f64, _h: f64) -> (f64, f64) {
+    if run.is_empty() {
+        return (0.0, 0.0);
+    }
+    let total = cumlen.last().copied().unwrap_or(0.0);
+    let s = s.clamp(0.0, total);
+    for (i, seg) in run.windows(2).enumerate() {
+        let (s0, s1) = (cumlen[i], cumlen[i + 1]);
+        if s <= s1 || i + 2 == run.len() {
+            let seg_len = s1 - s0;
+            let t = if seg_len > 0.0 {
+                ((s - s0) / seg_len).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return (
+                seg[0].0 + (seg[1].0 - seg[0].0) * t,
+                seg[0].1 + (seg[1].1 - seg[0].1) * t,
+            );
+        }
+    }
+    *run.last().unwrap()
+}
+
+/// Sort and merge overlapping/touching `[a, b]` intervals (pixel arc lengths).
+fn merge_intervals(mut intervals: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    intervals.retain(|(a, b)| b > a);
+    intervals.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1 {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    merged
+}
+
+/// Cut the `[a, b]` pixel-arc-length intervals out of a normalised run,
+/// returning the remaining pieces with interpolated boundary points.
+fn cut_run(
+    run: &[(f64, f64)],
+    cumlen: &[f64],
+    intervals_px: &[(f64, f64)],
+    w: f64,
+    h: f64,
+) -> Vec<Vec<(f64, f64)>> {
+    let intervals = merge_intervals(intervals_px.to_vec());
+    if intervals.is_empty() || run.len() < 2 {
+        return vec![run.to_vec()];
+    }
+    let total = cumlen.last().copied().unwrap_or(0.0);
+    let mut bounds: Vec<f64> = vec![0.0, total];
+    for &(a, b) in &intervals {
+        bounds.push(a.clamp(0.0, total));
+        bounds.push(b.clamp(0.0, total));
+    }
+    bounds.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    bounds.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
+
+    let in_gap = |s: f64| intervals.iter().any(|&(a, b)| s > a && s < b);
+    let mut pieces: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut current: Vec<(f64, f64)> = Vec::new();
+    for span in bounds.windows(2) {
+        let (s0, s1) = (span[0], span[1]);
+        if s1 - s0 < 1e-12 {
+            continue;
+        }
+        if in_gap((s0 + s1) / 2.0) {
+            if current.len() >= 2 {
+                pieces.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            continue;
+        }
+        let p0 = point_at_s_px(run, cumlen, s0, w, h);
+        let p1 = point_at_s_px(run, cumlen, s1, w, h);
+        if current.last() != Some(&p0) {
+            current.push(p0);
+        }
+        if current.last() != Some(&p1) {
+            current.push(p1);
+        }
+    }
+    if current.len() >= 2 {
+        pieces.push(current);
+    }
+    pieces
+}
+
+/// Closest-point projection result for a label anchor onto a trace.
+#[derive(Debug, Clone, Copy)]
+struct Projection {
+    run_idx: usize,
+    s_px: f64,
+    dist_px: f64,
+    point_px: (f64, f64),
+}
+
+/// Project a pixel-space anchor onto the closest point of any run of
+/// a trace (runs in normalised coords; pixel transform:
+/// `px = left + nx*w`, `py = top + (1-ny)*h`).
+fn project_onto_runs(
+    runs: &[Vec<(f64, f64)>],
+    cumlens: &[Vec<f64>],
+    anchor_px: (f64, f64),
+    left: f64,
+    top: f64,
+    w: f64,
+    h: f64,
+) -> Option<Projection> {
+    let to_px = |(nx, ny): (f64, f64)| (left + nx * w, top + (1.0 - ny) * h);
+    let mut best: Option<Projection> = None;
+    for (run_idx, run) in runs.iter().enumerate() {
+        let cumlen = &cumlens[run_idx];
+        for (i, seg) in run.windows(2).enumerate() {
+            let a = to_px(seg[0]);
+            let b = to_px(seg[1]);
+            let ab = (b.0 - a.0, b.1 - a.1);
+            let len2 = ab.0 * ab.0 + ab.1 * ab.1;
+            let t = if len2 > 0.0 {
+                (((anchor_px.0 - a.0) * ab.0 + (anchor_px.1 - a.1) * ab.1) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let point_px = (a.0 + ab.0 * t, a.1 + ab.1 * t);
+            let dist_px =
+                ((anchor_px.0 - point_px.0).powi(2) + (anchor_px.1 - point_px.1).powi(2)).sqrt();
+            let better = match &best {
+                None => true,
+                Some(prev) => dist_px < prev.dist_px,
+            };
+            if better {
+                best = Some(Projection {
+                    run_idx,
+                    s_px: cumlen[i] + t * (cumlen[i + 1] - cumlen[i]),
+                    dist_px,
+                    point_px,
+                });
+            }
+        }
+    }
+    best
+}
+
+/// Per-trace pixel/normalised geometry built before label resolution.
+struct TraceGeom {
+    runs: Vec<Vec<(f64, f64)>>,
+    cumlens: Vec<Vec<f64>>,
+}
+
+/// A label candidate before collision/gap resolution.
+struct LabelCandidate {
+    trace_pos: usize,
+    kind: IsolineKind,
+    anchor_px: (f64, f64),
+    angle_deg: f64,
+    text: String,
+    text_w: f64,
+}
+
+/// estimated text width in pixels.
+fn estimate_text_w(text: &str) -> f64 {
+    text.chars().count() as f64 * LABEL_FONT_SIZE * 0.62
 }
 
 fn trace_points(trace: &PlottedTrace) -> Vec<(f64, f64)> {
@@ -569,7 +775,6 @@ const LABEL_FONT_SIZE: f64 = 13.0;
 /// with its readability-folded screen rotation in degrees.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingLabel {
-    pub kind: IsolineKind,
     pub x_px: i32,
     pub y_px: i32,
     /// Screen rotation (SVG/canvas convention: clockwise positive,
@@ -641,50 +846,86 @@ fn label_bbox(label: &PendingLabel) -> (f64, f64, f64, f64) {
 /// Drop labels that fall outside the plot area or collide with an
 /// already-kept label (priority order: entropy, quality, …). This is
 /// the renderer's overlap guard on top of the core placement logic.
-fn filter_labels(labels: Vec<PendingLabel>, axes_rect: (f64, f64, f64, f64)) -> Vec<PendingLabel> {
-    let mut sorted = labels;
-    sorted.sort_by_key(|label| label_priority(label.kind));
+/// Geometric cut intervals per (trace, run), in pixel arc lengths.
+type CutMap = std::collections::BTreeMap<(usize, usize), Vec<(f64, f64)>>;
+
+fn resolve_labels(
+    candidates: Vec<LabelCandidate>,
+    geoms: &[TraceGeom],
+    axes_rect: (f64, f64, f64, f64),
+    pix_w: f64,
+    pix_h: f64,
+) -> (Vec<PendingLabel>, CutMap) {
+    let mut sorted = candidates;
+    sorted.sort_by_key(|c| label_priority(c.kind));
     let mut accepted: Vec<PendingLabel> = Vec::new();
     let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
-    for label in sorted {
-        // Try the original anchor, then shifts along the curve
-        // tangent (both directions) before giving up on this label.
-        let text_w = label.text.chars().count() as f64 * LABEL_FONT_SIZE * 0.62;
-        let rad = label.angle_deg.to_radians();
+    let mut cuts: CutMap = CutMap::new();
+    let pad = 4.0;
+    for cand in sorted {
+        let gap_len = cand.text_w + 2.0 * pad;
+        let rad = cand.angle_deg.to_radians();
         let (sin, cos) = rad.sin_cos();
-        let step = text_w / 2.0 + 6.0;
+        let step = cand.text_w / 2.0 + 6.0;
         let offsets = [0.0, step, -step, 2.0 * step, -2.0 * step];
+        let geom = &geoms[cand.trace_pos];
         let mut placed: Option<PendingLabel> = None;
         for off in offsets {
-            let cand = PendingLabel {
-                x_px: (label.x_px as f64 + cos * off).round() as i32,
-                y_px: (label.y_px as f64 + sin * off).round() as i32,
-                ..label.clone()
-            };
-            // Anchor must stay inside the plot area (the halo may
-            // legitimately paint a few pixels over the frame).
-            if (cand.x_px as f64) < axes_rect.0
-                || (cand.x_px as f64) > axes_rect.2
-                || (cand.y_px as f64) < axes_rect.1
-                || (cand.y_px as f64) > axes_rect.3
+            let anchor = (cand.anchor_px.0 + cos * off, cand.anchor_px.1 + sin * off);
+            if anchor.0 < axes_rect.0
+                || anchor.0 > axes_rect.2
+                || anchor.1 < axes_rect.1
+                || anchor.1 > axes_rect.3
             {
                 continue;
             }
-            let (x0, y0, x1, y1) = label_bbox(&cand);
+            let Some(proj) = project_onto_runs(
+                &geom.runs,
+                &geom.cumlens,
+                anchor,
+                axes_rect.0,
+                axes_rect.1,
+                pix_w,
+                pix_h,
+            ) else {
+                continue;
+            };
+            if proj.dist_px > 24.0 {
+                continue;
+            }
+            let a = proj.s_px - gap_len / 2.0;
+            let b = proj.s_px + gap_len / 2.0;
+            let run_total = geom.cumlens[proj.run_idx].last().copied().unwrap_or(0.0);
+            // The gap must fit entirely inside this run; otherwise
+            // drop the label rather than cut disproportionately.
+            if a < 0.0 || b > run_total {
+                continue;
+            }
+            let pending = PendingLabel {
+                x_px: proj.point_px.0.round() as i32,
+                y_px: proj.point_px.1.round() as i32,
+                angle_deg: cand.angle_deg,
+                text: cand.text.clone(),
+            };
+            let (x0, y0, x1, y1) = label_bbox(&pending);
             let collides = boxes
                 .iter()
-                .any(|b| x0 < b.2 + 2.0 && x1 > b.0 - 2.0 && y0 < b.3 + 2.0 && y1 > b.1 - 2.0);
-            if !collides {
-                boxes.push((x0, y0, x1, y1));
-                placed = Some(cand);
-                break;
+                .any(|bb| x0 < bb.2 + 2.0 && x1 > bb.0 - 2.0 && y0 < bb.3 + 2.0 && y1 > bb.1 - 2.0);
+            if collides {
+                continue;
             }
+            boxes.push((x0, y0, x1, y1));
+            cuts.entry((cand.trace_pos, proj.run_idx))
+                .or_default()
+                .push((a, b));
+            placed = Some(pending);
+            break;
         }
         if let Some(label) = placed {
             accepted.push(label);
         }
     }
-    accepted
+    (accepted, cuts)
 }
 
 // ---------------------------------------------------------------------
@@ -869,30 +1110,18 @@ where
     );
     let area_w = (ax1 - ax0).abs().max(1) as f64;
     let area_h = (ay1 - ay0).abs().max(1) as f64;
-    let mut pending_labels: Vec<PendingLabel> = Vec::new();
-
-    for trace in &traces {
-        let has_style_override = opts
-            .overrides
-            .get(&trace.kind)
-            .is_some_and(|ov| ov.style.is_some());
-        let (eff_color, eff_linestyle, eff_linewidth) =
-            effective_trace_style(trace.kind, &trace.style, opts.theme, has_style_override);
-        let style = shape_style(&eff_color, eff_linewidth);
-        let pattern = dash_pattern(&eff_linestyle);
-        for run in dash_runs(
-            &trace_points(trace),
-            &opts.limits,
-            x_scale,
-            y_scale,
-            pattern,
-        ) {
-            let coords = run.to_vec();
-            chart
-                .draw_series([PathElement::new(coords, style)])
-                .map_err(|e| RenderError::Drawing(format!("{e:?}")))?;
-        }
-
+    // Phase A: per-trace normalised geometry + label candidates.
+    let mut geoms: Vec<TraceGeom> = Vec::with_capacity(traces.len());
+    let mut candidates: Vec<LabelCandidate> = Vec::new();
+    for (trace_pos, trace) in traces.iter().enumerate() {
+        let points = trace_points(trace);
+        let normed = norm_points(&points, &opts.limits, x_scale, y_scale);
+        let runs = continuous_runs(&normed);
+        let cumlens = runs
+            .iter()
+            .map(|run| cumlen_px(run, area_w, area_h))
+            .collect();
+        geoms.push(TraceGeom { runs, cumlens });
         if opts.show_labels {
             let kind_property = trace.kind.property();
             let unit_text = if opts.latex_units {
@@ -909,16 +1138,64 @@ where
                 &unit_text,
                 opts.latex_units,
             ) {
-                let (px, py) = chart.backend_coord(&(label.x, label.y));
-                pending_labels.push(PendingLabel {
+                let (Some(nx), Some(ny)) = (
+                    norm(label.x, opts.limits.x_min, opts.limits.x_max, x_scale),
+                    norm(label.y, opts.limits.y_min, opts.limits.y_max, y_scale),
+                ) else {
+                    continue;
+                };
+                let text = reformat_label_text(&label.text);
+                candidates.push(LabelCandidate {
+                    trace_pos,
                     kind: trace.kind,
-                    x_px: px,
-                    y_px: py,
+                    anchor_px: (axes_rect.0 + nx * area_w, axes_rect.1 + (1.0 - ny) * area_h),
                     // Core angle is mathematical (CCW, y up); screen
                     // rotation is clockwise (y down): negate, fold.
                     angle_deg: fold_angle(-label.angle_deg),
-                    text: reformat_label_text(&label.text),
+                    text_w: estimate_text_w(&text),
+                    text,
                 });
+            }
+        }
+    }
+
+    // Phase B: resolve labels (projection onto their own curve, gap
+    // feasibility, collision filtering) and collect geometric cut
+    // intervals per trace/run.
+    let (visible_labels, cuts) = resolve_labels(candidates, &geoms, axes_rect, area_w, area_h);
+
+    // Phase C: draw traces with the label gaps cut out of their own
+    // polylines (other isolines are untouched), then dash-split.
+    for (trace_pos, trace) in traces.iter().enumerate() {
+        let has_style_override = opts
+            .overrides
+            .get(&trace.kind)
+            .is_some_and(|ov| ov.style.is_some());
+        let (eff_color, eff_linestyle, eff_linewidth) =
+            effective_trace_style(trace.kind, &trace.style, opts.theme, has_style_override);
+        let style = shape_style(&eff_color, eff_linewidth);
+        let pattern = dash_pattern(&eff_linestyle);
+        let geom = &geoms[trace_pos];
+        for (run_idx, run) in geom.runs.iter().enumerate() {
+            let pieces = match cuts.get(&(trace_pos, run_idx)) {
+                Some(intervals) => cut_run(run, &geom.cumlens[run_idx], intervals, area_w, area_h),
+                None => vec![run.clone()],
+            };
+            for piece in &pieces {
+                for dash_piece in dash_split(piece, pattern) {
+                    let coords: Vec<(f64, f64)> = dash_piece
+                        .iter()
+                        .map(|&(nx, ny)| {
+                            (
+                                denorm(nx, opts.limits.x_min, opts.limits.x_max, x_scale),
+                                denorm(ny, opts.limits.y_min, opts.limits.y_max, y_scale),
+                            )
+                        })
+                        .collect();
+                    chart
+                        .draw_series([PathElement::new(coords, style)])
+                        .map_err(|e| RenderError::Drawing(format!("{e:?}")))?;
+                }
             }
         }
     }
@@ -977,8 +1254,6 @@ where
         }
     }
 
-    let visible_labels = filter_labels(pending_labels, axes_rect);
-
     root.present()
         .map_err(|e| RenderError::Drawing(format!("{e:?}")))?;
     Ok(visible_labels)
@@ -1020,18 +1295,18 @@ fn fmt_angle(angle_deg: f64) -> String {
 }
 
 /// Inject the collected isoline labels into the generated SVG as
-/// free-angle `<text>` elements with a background-coloured halo
-/// (`paint-order="stroke"` knockout), on top of the plotters drawing.
+/// free-angle `<text>` elements centred on their isoline (whose own
+/// polyline already has the gap cut — see `cut_run`), on top of the
+/// plotters drawing. No halo stroke: the interruption is geometric.
 fn inject_svg_labels(svg: &mut String, labels: &[PendingLabel], theme: Theme) {
     if labels.is_empty() {
         return;
     }
     let fg = theme.foreground_css();
-    let bg = theme.background_css();
     let mut elements = String::new();
     for label in labels {
         elements.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" transform=\"rotate({} {} {})\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"sans-serif\" font-size=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"3\" paint-order=\"stroke\" stroke-linejoin=\"round\">{}</text>\n",
+            "<text x=\"{}\" y=\"{}\" transform=\"rotate({} {} {})\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"sans-serif\" font-size=\"{}\" fill=\"{}\" >{}</text>\n",
             label.x_px,
             label.y_px,
             fmt_angle(label.angle_deg),
@@ -1039,7 +1314,6 @@ fn inject_svg_labels(svg: &mut String, labels: &[PendingLabel], theme: Theme) {
             label.y_px,
             LABEL_FONT_SIZE as u32,
             fg,
-            bg,
             xml_escape(&label.text),
         ));
     }
@@ -1050,8 +1324,9 @@ fn inject_svg_labels(svg: &mut String, labels: &[PendingLabel], theme: Theme) {
 }
 
 /// Render to an SVG string (native). Isoline labels are added as a
-/// post-pass with exact tangent rotation and knockout halo (see
-/// crate docs), which plotters' quarter-turn text cannot express.
+/// post-pass with exact tangent rotation, centred on their isoline
+/// with a geometric gap cut in that isoline (see crate docs), which
+/// plotters' quarter-turn text cannot express.
 pub fn render_svg(data: &DiagramData, opts: &RenderOptions) -> Result<String> {
     let mut output = String::new();
     let labels = {
@@ -1063,8 +1338,8 @@ pub fn render_svg(data: &DiagramData, opts: &RenderOptions) -> Result<String> {
 }
 
 /// Draw collected isoline labels directly on a canvas with
-/// `save/translate/rotate/fillText` and a background-coloured halo
-/// rectangle behind each text (free angle, knockout effect).
+/// `save/translate/rotate/fillText`, centred on their isoline
+/// (free angle; the line's gap is cut in the trace geometry).
 #[cfg(target_arch = "wasm32")]
 fn draw_labels_on_canvas(canvas_id: &str, labels: &[PendingLabel], theme: Theme) -> Result<()> {
     if labels.is_empty() {
@@ -1091,32 +1366,30 @@ fn draw_labels_on_canvas(canvas_id: &str, labels: &[PendingLabel], theme: Theme)
         .map_err(|_| canvas_err("context is not a CanvasRenderingContext2d"))?;
 
     ctx.set_font(&format!("{}px sans-serif", LABEL_FONT_SIZE as u32));
-    // Text is centred manually (see fill_text offset below) instead
-    // of set_text_align/set_text_baseline, whose signatures differ
-    // between web-sys versions (&str vs enum).
-
-    let bg_value = wasm_bindgen::JsValue::from_str(theme.background_css());
+    // textAlign="center" / textBaseline="middle" set through Reflect
+    // (version-agnostic: web-sys exposes these as &str in old
+    // versions and as enums in newer ones).
+    let ctx_value: wasm_bindgen::JsValue = ctx.clone().into();
+    let _ = js_sys::Reflect::set(
+        &ctx_value,
+        &wasm_bindgen::JsValue::from_str("textAlign"),
+        &wasm_bindgen::JsValue::from_str("center"),
+    );
+    let _ = js_sys::Reflect::set(
+        &ctx_value,
+        &wasm_bindgen::JsValue::from_str("textBaseline"),
+        &wasm_bindgen::JsValue::from_str("middle"),
+    );
     let fg_value = wasm_bindgen::JsValue::from_str(theme.foreground_css());
-    let pad = 3.0;
+    ctx.set_fill_style(&fg_value);
     for label in labels {
         ctx.save();
-        ctx.translate(label.x_px as f64, label.y_px as f64);
-        ctx.rotate(label.angle_deg.to_radians());
-        let text_width = ctx
-            .measure_text(&label.text)
-            .map(|metrics| metrics.width())
-            .unwrap_or_else(|_| label.text.chars().count() as f64 * LABEL_FONT_SIZE * 0.62);
-        ctx.set_fill_style(&bg_value);
-        ctx.fill_rect(
-            -text_width / 2.0 - pad,
-            -LABEL_FONT_SIZE / 2.0 - pad,
-            text_width + 2.0 * pad,
-            LABEL_FONT_SIZE + 2.0 * pad,
-        );
-        ctx.set_fill_style(&fg_value);
-        // Centre horizontally by measured width; vertically offset
-        // by ~cap-height/2 from the alphabetic baseline.
-        ctx.fill_text(&label.text, -text_width / 2.0, LABEL_FONT_SIZE * 0.35)
+        let _ = ctx.translate(label.x_px as f64, label.y_px as f64);
+        let _ = ctx.rotate(label.angle_deg.to_radians());
+        // No halo rectangle: the label's own isoline has a real
+        // geometric gap cut at this anchor (see cut_run); other
+        // isolines crossing nearby stay visible.
+        ctx.fill_text(&label.text, 0.0, 0.0)
             .map_err(|_| canvas_err("fillText failed"))?;
         ctx.restore();
     }
@@ -1229,5 +1502,102 @@ mod tests {
         assert_eq!((c.as_str(), l.as_str()), ("#363636", "--"));
         let (c, l, _) = effective_trace_style(IsolineKind::Entropy, &base, Theme::Light, false);
         assert_eq!((c.as_str(), l.as_str()), ("#363636", "--"));
+    }
+
+    // ---- geometric label gaps ------------------------------------
+
+    #[test]
+    fn cut_run_interpolates_gap_edges() {
+        let run = vec![(0.0, 0.5), (1.0, 0.5)];
+        let cum = cumlen_px(&run, 1000.0, 100.0);
+        assert_eq!(cum, vec![0.0, 1000.0]);
+        let pieces = cut_run(&run, &cum, &[(400.0, 600.0)], 1000.0, 100.0);
+        assert_eq!(pieces.len(), 2);
+        assert!((pieces[0][0].0 - 0.0).abs() < 1e-12);
+        assert!(
+            (pieces[0][1].0 - 0.4).abs() < 1e-9,
+            "left edge interpolated"
+        );
+        assert!(
+            (pieces[1][0].0 - 0.6).abs() < 1e-9,
+            "right edge interpolated"
+        );
+        assert!((pieces[1][1].0 - 1.0).abs() < 1e-12);
+        // No cut interval -> run untouched.
+        assert_eq!(cut_run(&run, &cum, &[], 1000.0, 100.0), vec![run.clone()]);
+        // Overlapping intervals merge into one hole.
+        let merged_pieces = cut_run(&run, &cum, &[(300.0, 500.0), (450.0, 700.0)], 1000.0, 100.0);
+        assert_eq!(merged_pieces.len(), 2);
+        assert!((merged_pieces[0][1].0 - 0.3).abs() < 1e-9);
+        assert!((merged_pieces[1][0].0 - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn project_onto_runs_uses_pixel_arc_length() {
+        // L-shaped run: horizontal then vertical (normalised).
+        let runs = vec![vec![(0.0, 0.0), (0.5, 0.0), (0.5, 1.0)]];
+        let cumlens = vec![cumlen_px(&runs[0], 1000.0, 100.0)];
+        // pixel space: left=0, top=0, w=1000, h=100.
+        // (0,0)->(500,100); (0.5,0)->(500,100)? careful: ny=0 -> py=100.
+        // Anchor near the vertical segment midpoint (500, 50):
+        let proj = project_onto_runs(&runs, &cumlens, (505.0, 50.0), 0.0, 0.0, 1000.0, 100.0)
+            .expect("projection exists");
+        assert_eq!(proj.run_idx, 0);
+        // s = 500 (horizontal length) + 50 (half the vertical, in px:
+        // vertical normalised length 1.0 * h=100 -> 50px to midpoint).
+        assert!((proj.s_px - 550.0).abs() < 1e-6, "s_px={}", proj.s_px);
+        assert!((proj.dist_px - 5.0).abs() < 1e-9);
+        assert!((proj.point_px.0 - 500.0).abs() < 1e-9);
+        assert!((proj.point_px.1 - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn resolve_labels_cuts_gap_and_drops_too_short_runs() {
+        let rect = (0.0, 0.0, 1000.0, 100.0);
+        // Trace 0: long horizontal run across the whole plot (1000px).
+        // Trace 1: only 20px long — cannot host a 108px gap.
+        let geoms = vec![
+            TraceGeom {
+                runs: vec![vec![(0.0, 0.5), (1.0, 0.5)]],
+                cumlens: vec![vec![0.0, 1000.0]],
+            },
+            TraceGeom {
+                runs: vec![vec![(0.49, 0.5), (0.51, 0.5)]],
+                cumlens: vec![vec![0.0, 20.0]],
+            },
+        ];
+        let candidates = vec![
+            LabelCandidate {
+                trace_pos: 0,
+                kind: IsolineKind::Entropy,
+                anchor_px: (500.0, 50.0),
+                angle_deg: 0.0,
+                text: "2000".to_owned(),
+                text_w: 100.0,
+            },
+            LabelCandidate {
+                trace_pos: 1,
+                kind: IsolineKind::Temperature,
+                anchor_px: (500.0, 50.0),
+                angle_deg: 0.0,
+                text: "100.0 °C".to_owned(),
+                text_w: 100.0,
+            },
+        ];
+        let (labels, cuts) = resolve_labels(candidates, &geoms, rect, 1000.0, 100.0);
+        // Only the entropy label survives: the temperature run is too
+        // short for the gap (same anchor would also collide).
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].text, "2000");
+        assert_eq!((labels[0].x_px, labels[0].y_px), (500, 50));
+        let intervals = cuts.get(&(0usize, 0usize)).expect("cut recorded");
+        assert_eq!(intervals.len(), 1);
+        let (a, b) = intervals[0];
+        // text_w 100 + 2*4 padding => 108px gap centred on s=500.
+        assert!(
+            (a - 446.0).abs() < 1e-9 && (b - 554.0).abs() < 1e-9,
+            "{a}..{b}"
+        );
+        assert!(cuts.get(&(1usize, 0usize)).is_none());
     }
 }

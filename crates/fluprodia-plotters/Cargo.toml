@@ -37,6 +37,10 @@ web-sys = { version = "0.3", features = [
     "TextMetrics",
 ] }
 wasm-bindgen = "0.2"
+# js-sys (wasm32 only): Reflect-based textAlign/textBaseline setters
+# for the canvas label pass (web-sys signature differs across
+# versions). Already in the graph via web-sys: negligible size impact.
+js-sys = "0.3"
 
 [features]
 default = []

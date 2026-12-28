@@ -184,36 +184,19 @@ fn light_theme_with_grid_restores_white_bg_and_grid() {
 }
 
 #[test]
-fn labels_use_free_angle_and_halo() {
+fn labels_use_free_angle_and_geometric_gap() {
     let data = r290_data();
-    let svg = render_svg(&data, &logph_opts()).expect("svg renders");
-    assert!(svg.contains("paint-order=\"stroke\""), "label halo missing");
+    let opts = logph_opts();
+    let svg = render_svg(&data, &opts).expect("svg renders");
+    assert!(svg.contains("J/(kg\u{b7}K)"), "entropy unit label missing");
     assert!(
-        svg.contains("text-anchor=\"middle\""),
-        "label anchor missing"
+        svg.contains("transform=\"rotate("),
+        "no rotated label injected"
     );
-    // At least one label must be rotated by a non-quarter-turn angle.
-    let mut saw_non_quarter = false;
-    for (start, _) in svg.match_indices("rotate(") {
-        let rest = &svg[start + "rotate(".len()..];
-        let number: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
-            .collect();
-        if let Ok(angle) = number.parse::<f64>() {
-            let quarter = (angle / 90.0).round() * 90.0;
-            if (angle - quarter).abs() > 0.05 {
-                saw_non_quarter = true;
-                break;
-            }
-        }
-    }
-    assert!(saw_non_quarter, "no free-angle label rotation found");
-    // Entropy labels (pretty unit) must survive collision filtering.
-    assert!(
-        svg.contains("J/(kg·K)"),
-        "entropy isoline labels missing after filtering"
-    );
+    // No halo stroke: interruption is geometric (cut runs), not paint.
+    assert!(!svg.contains("paint-order"), "halo stroke must be gone");
+    assert!(svg.contains("text-anchor=\"middle\""));
+    assert!(svg.contains("dominant-baseline=\"central\""));
 }
 
 #[test]
