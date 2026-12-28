@@ -7,14 +7,30 @@
 //!   `fluprodia-core` (exact ports of `_iter_isoline_traces` and
 //!   `_draw_isoline_label`);
 //! - plotters text rotation is limited to quarter turns
-//!   (`FontTransform`), so label angles are quantised to the nearest
-//!   90°; the exact angle remains available from
-//!   `fluprodia_core::diagram::label_placements`;
-//! - label halo/background boxes (matplotlib `bbox`) are not drawn;
+//!   (`FontTransform`), so isoline labels bypass plotters text: they
+//!   are collected with their exact core tangent angle (pixel-mapped
+//!   through the chart) and drawn in a dedicated pass — SVG
+//!   `<text transform="rotate(...)">` injection for `render_svg`,
+//!   direct `CanvasRenderingContext2d` calls for `render_to_canvas`;
+//! - every isoline label gets a knockout halo in the background
+//!   colour (SVG `paint-order="stroke"`, or a filled rect + text on
+//!   canvas) so no curve crosses the text, mirroring matplotlib's
+//!   `bbox` effect;
 //! - dashed styles are realised by splitting polylines into dash
 //!   sub-segments in normalised axis space (plotters has no dash API);
 //! - LaTeX unit strings (`$\frac{…}{…}$`) are off by default
-//!   (`latex_units = false`) because plotters renders them literally.
+//!   (`latex_units = false`) because plotters renders them literally;
+//!   instead units are shown with clean Unicode notation
+//!   ([`pretty_unit`]: `m³/kg`, `J/(kg·K)`, …) and isoline values are
+//!   rounded to ~4 significant figures ([`format_isoval`]).
+//!
+//! Visual theme: **dark by default** (black figure/plot background,
+//! white frame/ticks/titles, no grid), matching the fluprodia
+//! reference figures; [`Theme::Light`] restores the white-background
+//! Python look. In the dark theme the default isoline palette is
+//! remapped for contrast (solid white entropy network, light-grey
+//! quality, mid-grey dashed T/p/h, dimmer dotted volume) unless a
+//! per-kind style override is supplied in `RenderOptions::overrides`.
 
 use std::collections::BTreeMap;
 
@@ -46,6 +62,68 @@ pub type Result<T> = std::result::Result<T, RenderError>;
 // Options & cycle overlay
 // ---------------------------------------------------------------------
 
+/// Colour theme of the rendered figure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    /// Black figure/plot background, white frame, ticks, titles and
+    /// labels, no grid by default — the fluprodia reference look.
+    #[default]
+    Dark,
+    /// White background, black frame/text — the Python/matplotlib
+    /// look with the core default isoline styles.
+    Light,
+}
+
+impl Theme {
+    /// Parse `"dark"` / `"light"` (JS API spelling).
+    pub fn from_name(name: &str) -> std::result::Result<Self, String> {
+        match name {
+            "dark" => Ok(Theme::Dark),
+            "light" => Ok(Theme::Light),
+            other => Err(format!(
+                "unknown theme '{other}'; expected 'dark' or 'light'"
+            )),
+        }
+    }
+
+    /// Figure/plot background colour.
+    pub fn background(self) -> RGBColor {
+        match self {
+            Theme::Dark => RGBColor(0, 0, 0),
+            Theme::Light => RGBColor(255, 255, 255),
+        }
+    }
+
+    /// Frame, tick, title and label colour.
+    pub fn foreground(self) -> RGBColor {
+        match self {
+            Theme::Dark => RGBColor(255, 255, 255),
+            Theme::Light => RGBColor(0, 0, 0),
+        }
+    }
+
+    /// Background as CSS hex (label halos, SVG injection).
+    pub fn background_css(self) -> &'static str {
+        match self {
+            Theme::Dark => "#000000",
+            Theme::Light => "#FFFFFF",
+        }
+    }
+
+    /// Foreground as CSS hex.
+    pub fn foreground_css(self) -> &'static str {
+        match self {
+            Theme::Dark => "#FFFFFF",
+            Theme::Light => "#000000",
+        }
+    }
+
+    fn rgb_components(self) -> (u8, u8, u8) {
+        let c = self.foreground();
+        (c.0, c.1, c.2)
+    }
+}
+
 /// Options for rendering one diagram.
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
@@ -70,6 +148,11 @@ pub struct RenderOptions {
     pub overrides: BTreeMap<IsolineKind, TraceOverride>,
     /// Optional thermodynamic cycle overlay.
     pub cycle: Option<CycleOverlay>,
+    /// Colour theme (default [`Theme::Dark`]).
+    pub theme: Theme,
+    /// Draw major/minor grid lines (default false — reference style
+    /// has no grid; axis ticks/labels/frame are drawn either way).
+    pub grid: bool,
 }
 
 impl RenderOptions {
@@ -86,6 +169,8 @@ impl RenderOptions {
             latex_units: false,
             overrides: BTreeMap::new(),
             cycle: None,
+            theme: Theme::Dark,
+            grid: false,
         }
     }
 
@@ -105,6 +190,18 @@ impl RenderOptions {
     /// Attach a cycle overlay.
     pub fn with_cycle(mut self, cycle: CycleOverlay) -> Self {
         self.cycle = Some(cycle);
+        self
+    }
+
+    /// Set the colour theme.
+    pub fn with_theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    /// Enable major/minor grid lines.
+    pub fn with_grid(mut self, grid: bool) -> Self {
+        self.grid = grid;
         self
     }
 }
@@ -377,32 +474,234 @@ fn trace_points(trace: &PlottedTrace) -> Vec<(f64, f64)> {
         .collect()
 }
 
-fn quantize_rotation(angle_deg: f64) -> FontTransform {
-    // Core angle is matplotlib-style (counter-clockwise, y up).
-    // Screen/SVG rotation is clockwise (y down): negate, then snap.
-    let screen = (-angle_deg).rem_euclid(360.0);
-    if (45.0..135.0).contains(&screen) {
-        FontTransform::Rotate90
-    } else if (135.0..225.0).contains(&screen) {
-        FontTransform::Rotate180
-    } else if (225.0..315.0).contains(&screen) {
-        FontTransform::Rotate270
-    } else {
-        FontTransform::None
+/// Clean Unicode rendering of a display unit string for axis and
+/// isoline labels: `m^3/kg` -> `m³/kg`, `J/kgK` / `J/kg/K` /
+/// `J/(kg*K)` -> `J/(kg·K)`, `cm3/kg` -> `cm³/kg`, etc. Units that
+/// need no cleanup (`bar`, `kJ/kg`, `°C`, `%`, …) pass through.
+pub fn pretty_unit(unit: &str) -> String {
+    let s = unit.trim();
+    // Entropy-like compound units: <num>/kgK, <num>/kg/K, <num>/(kg*K).
+    if let Some((num, rest)) = s.split_once('/') {
+        if rest == "kgK" || rest == "kg/K" || rest == "(kg*K)" || rest == "(kg·K)" {
+            return format!("{num}/(kg·K)");
+        }
     }
+    s.replace("cm3/", "cm³/")
+        .replace("m**3/", "m³/")
+        .replace("m^3/", "m³/")
+        .replace("m3/", "m³/")
+        .replace("^3", "³")
+        .replace("^2", "²")
+}
+
+/// Format an isoline value with ~4 significant figures, trimming
+/// padding zeros but keeping one decimal (`606.36167302` -> `606.4`,
+/// `100.0` -> `100.0`, `0.30000000004` -> `0.3`, `0.001364` stays
+/// `0.001364`). Non-finite values fall back to Python-style formatting.
+pub fn format_isoval(value: f64) -> String {
+    if !value.is_finite() {
+        return diagram::python_float_str(value);
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            "-0.0".to_owned()
+        } else {
+            "0.0".to_owned()
+        };
+    }
+    let exp = value.abs().log10().floor() as i32;
+    let decimals = (3 - exp).clamp(0, 15) as usize;
+    let raw = format!("{value:.decimals$}");
+    if !raw.contains('.') {
+        return raw;
+    }
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.contains('.') {
+        trimmed.to_owned()
+    } else {
+        // Fraction was all zeros: keep one decimal ("100.0").
+        format!("{trimmed}.0")
+    }
+}
+
+/// Rewrite the leading number of a core label text (`"<value> <unit>"`)
+/// with [`format_isoval`]; unparseable prefixes pass through unchanged.
+fn reformat_label_text(text: &str) -> String {
+    if let Some((num, rest)) = text.split_once(' ') {
+        if let Ok(value) = num.parse::<f64>() {
+            return format!("{} {}", format_isoval(value), rest);
+        }
+    }
+    text.to_owned()
+}
+
+/// Effective (colour, linestyle, linewidth) for a trace under `theme`.
+/// Explicit per-kind style overrides are always respected; in the
+/// light theme the core (Python) defaults are used verbatim. In the
+/// dark theme the palette is remapped for contrast on black: entropy
+/// is the bright solid network, quality light grey solid, T/p/h
+/// mid-grey dashed, volume dimmer dotted.
+fn effective_trace_style(
+    kind: IsolineKind,
+    base: &fluprodia_core::property::LineStyle,
+    theme: Theme,
+    has_style_override: bool,
+) -> (String, String, f64) {
+    if has_style_override || theme == Theme::Light {
+        return (base.color.clone(), base.linestyle.clone(), base.linewidth);
+    }
+    let (color, linestyle) = match kind {
+        IsolineKind::Entropy => ("#FFFFFF", "-"),
+        IsolineKind::Quality => ("#D8D8D8", "-"),
+        IsolineKind::Pressure => ("#9A9A9A", "--"),
+        IsolineKind::Temperature => ("#9A9A9A", "--"),
+        IsolineKind::Enthalpy => ("#9A9A9A", "--"),
+        IsolineKind::Volume => ("#767676", ":"),
+    };
+    (color.to_owned(), linestyle.to_owned(), base.linewidth)
+}
+
+/// Isoline label font size in pixels (SVG text and canvas pass).
+const LABEL_FONT_SIZE: f64 = 13.0;
+
+/// An isoline label collected during chart drawing, in exact pixel
+/// coordinates of the output (from `ChartContext::backend_coord`),
+/// with its readability-folded screen rotation in degrees.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingLabel {
+    pub kind: IsolineKind,
+    pub x_px: i32,
+    pub y_px: i32,
+    /// Screen rotation (SVG/canvas convention: clockwise positive,
+    /// y down), folded into (-90, 90] so text is never upside down.
+    pub angle_deg: f64,
+    pub text: String,
+}
+
+/// Fold a screen angle into (-90, 90] by adding/subtracting 180°,
+/// so labels are never upside down (core angles are already tangent;
+/// this only removes the 180° ambiguity of a line direction).
+fn fold_angle(angle_deg: f64) -> f64 {
+    if !angle_deg.is_finite() {
+        return 0.0;
+    }
+    let mut a = angle_deg;
+    while a > 90.0 {
+        a -= 180.0;
+    }
+    while a <= -90.0 {
+        a += 180.0;
+    }
+    a
+}
+
+/// Priority rank for collision resolution (lower = kept first):
+/// the entropy network and quality lines keep their labels preferentially.
+fn label_priority(kind: IsolineKind) -> u8 {
+    match kind {
+        IsolineKind::Entropy => 0,
+        IsolineKind::Quality => 1,
+        IsolineKind::Temperature => 2,
+        IsolineKind::Pressure => 3,
+        IsolineKind::Enthalpy => 4,
+        IsolineKind::Volume => 5,
+    }
+}
+
+/// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` in pixels
+/// of a rotated label, using a conservative text-width estimate
+/// (0.62 em per character at the label font size).
+fn label_bbox(label: &PendingLabel) -> (f64, f64, f64, f64) {
+    let w = label.text.chars().count() as f64 * LABEL_FONT_SIZE * 0.62;
+    let h = LABEL_FONT_SIZE;
+    let rad = label.angle_deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let cx = label.x_px as f64;
+    let cy = label.y_px as f64;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (dx, dy) in [
+        (-w / 2.0, -h / 2.0),
+        (w / 2.0, -h / 2.0),
+        (w / 2.0, h / 2.0),
+        (-w / 2.0, h / 2.0),
+    ] {
+        let px = cx + dx * cos - dy * sin;
+        let py = cy + dx * sin + dy * cos;
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+/// Drop labels that fall outside the plot area or collide with an
+/// already-kept label (priority order: entropy, quality, …). This is
+/// the renderer's overlap guard on top of the core placement logic.
+fn filter_labels(labels: Vec<PendingLabel>, axes_rect: (f64, f64, f64, f64)) -> Vec<PendingLabel> {
+    let mut sorted = labels;
+    sorted.sort_by_key(|label| label_priority(label.kind));
+    let mut accepted: Vec<PendingLabel> = Vec::new();
+    let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for label in sorted {
+        // Try the original anchor, then shifts along the curve
+        // tangent (both directions) before giving up on this label.
+        let text_w = label.text.chars().count() as f64 * LABEL_FONT_SIZE * 0.62;
+        let rad = label.angle_deg.to_radians();
+        let (sin, cos) = rad.sin_cos();
+        let step = text_w / 2.0 + 6.0;
+        let offsets = [0.0, step, -step, 2.0 * step, -2.0 * step];
+        let mut placed: Option<PendingLabel> = None;
+        for off in offsets {
+            let cand = PendingLabel {
+                x_px: (label.x_px as f64 + cos * off).round() as i32,
+                y_px: (label.y_px as f64 + sin * off).round() as i32,
+                ..label.clone()
+            };
+            // Anchor must stay inside the plot area (the halo may
+            // legitimately paint a few pixels over the frame).
+            if (cand.x_px as f64) < axes_rect.0
+                || (cand.x_px as f64) > axes_rect.2
+                || (cand.y_px as f64) < axes_rect.1
+                || (cand.y_px as f64) > axes_rect.3
+            {
+                continue;
+            }
+            let (x0, y0, x1, y1) = label_bbox(&cand);
+            let collides = boxes
+                .iter()
+                .any(|b| x0 < b.2 + 2.0 && x1 > b.0 - 2.0 && y0 < b.3 + 2.0 && y1 > b.1 - 2.0);
+            if !collides {
+                boxes.push((x0, y0, x1, y1));
+                placed = Some(cand);
+                break;
+            }
+        }
+        if let Some(label) = placed {
+            accepted.push(label);
+        }
+    }
+    accepted
 }
 
 // ---------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------
 
-fn draw_diagram_generic<DB>(backend: DB, data: &DiagramData, opts: &RenderOptions) -> Result<()>
+fn draw_diagram_generic<DB>(
+    backend: DB,
+    data: &DiagramData,
+    opts: &RenderOptions,
+) -> Result<Vec<PendingLabel>>
 where
     DB: DrawingBackend,
     DB::ErrorType: std::fmt::Debug,
 {
     let root = backend.into_drawing_area();
-    root.fill(&WHITE)
+    root.fill(&opts.theme.background())
         .map_err(|e| RenderError::Drawing(format!("{e:?}")))?;
 
     let diagram_type = opts.diagram_type;
@@ -444,7 +743,7 @@ fn draw_with_ranges<DB, XR, YR>(
     opts: &RenderOptions,
     x_range: XR,
     y_range: YR,
-) -> Result<()>
+) -> Result<Vec<PendingLabel>>
 where
     DB: DrawingBackend,
     DB::ErrorType: std::fmt::Debug,
@@ -456,7 +755,9 @@ where
     let drawing_area = root.clone();
     let mut builder = ChartBuilder::on(&drawing_area);
     if let Some(title) = &opts.title {
-        builder.caption(title.as_str(), ("sans-serif", 20));
+        let mut caption_style = TextStyle::from(("sans-serif", 20).into_font());
+        caption_style.color = plotters::style::Color::to_backend_color(&opts.theme.foreground());
+        builder.caption(title.as_str(), caption_style);
     }
     builder
         .margin(10)
@@ -466,24 +767,72 @@ where
     let mut chart = builder
         .build_cartesian_2d(x_range, y_range)
         .map_err(|e| RenderError::Drawing(format!("{e:?}")))?;
+    chart
+        .plotting_area()
+        .fill(&opts.theme.background())
+        .map_err(|e| RenderError::Drawing(format!("{e:?}")))?;
 
     let x_property = opts.diagram_type.x_property();
     let y_property = opts.diagram_type.y_property();
-    let x_unit_text = if opts.latex_units {
-        diagram::beautiful_unit_string(data.units.unit(x_property))
-    } else {
-        data.units.unit(x_property).to_owned()
+    let display_unit = |property: Property| {
+        if opts.latex_units {
+            diagram::beautiful_unit_string(data.units.unit(property))
+        } else {
+            pretty_unit(data.units.unit(property))
+        }
     };
-    let y_unit_text = if opts.latex_units {
-        diagram::beautiful_unit_string(data.units.unit(y_property))
-    } else {
-        data.units.unit(y_property).to_owned()
-    };
+    let fg = opts.theme.foreground();
+    let (fr, fgc, fb) = opts.theme.rgb_components();
+    let tick_style = TextStyle::from(("sans-serif", 13).into_font()).color(&fg);
+    {
+        let mut mesh = chart.configure_mesh();
+        mesh.x_desc(format!(
+            "{} in {}",
+            x_property.key(),
+            display_unit(x_property)
+        ))
+        .y_desc(format!(
+            "{} in {}",
+            y_property.key(),
+            display_unit(y_property)
+        ))
+        .axis_style(ShapeStyle {
+            color: fg.into(),
+            filled: false,
+            stroke_width: 1,
+        })
+        .label_style(tick_style.clone())
+        .axis_desc_style(tick_style);
+        if opts.grid {
+            mesh.bold_line_style(ShapeStyle {
+                color: RGBAColor(fr, fgc, fb, 0.35),
+                filled: false,
+                stroke_width: 1,
+            })
+            .light_line_style(ShapeStyle {
+                color: RGBAColor(fr, fgc, fb, 0.15),
+                filled: false,
+                stroke_width: 1,
+            });
+        } else {
+            mesh.disable_mesh();
+        }
+        mesh.draw()
+            .map_err(|e| RenderError::Drawing(format!("{e:?}")))?;
+    }
+    // Full four-sided frame (plotters' mesh only draws bottom/left axes).
     chart
-        .configure_mesh()
-        .x_desc(format!("{} in {}", x_property.key(), x_unit_text))
-        .y_desc(format!("{} in {}", y_property.key(), y_unit_text))
-        .draw()
+        .draw_series([Rectangle::new(
+            [
+                (opts.limits.x_min, opts.limits.y_min),
+                (opts.limits.x_max, opts.limits.y_max),
+            ],
+            ShapeStyle {
+                color: fg.into(),
+                filled: false,
+                stroke_width: 1,
+            },
+        )])
         .map_err(|e| RenderError::Drawing(format!("{e:?}")))?;
 
     let traces = diagram::build_traces(data, opts.diagram_type, &opts.limits, &opts.overrides);
@@ -494,7 +843,7 @@ where
     // fine too, but drawing it allows a distinct thick line).
     if opts.show_saturation {
         if let Some(sat) = &data.saturation {
-            let dome_style = shape_style("#000000", 1.5);
+            let dome_style = shape_style(opts.theme.foreground_css(), 1.5);
             for branch in [&sat.liquid, &sat.vapor] {
                 let points = branch_points(data, branch, x_property, y_property);
                 for run in dash_runs(&points, &opts.limits, x_scale, y_scale, None) {
@@ -507,15 +856,30 @@ where
         }
     }
 
-    // Pixel size of the axes area (for label angles). Chart drawing
-    // area reports its own size; fall back to the full image.
-    let (root_w, root_h) = root.dim_in_pixel();
-    let area_w = root_w.saturating_sub(75).max(1);
-    let area_h = root_h.saturating_sub(90).max(1);
+    // Exact pixel geometry of the axes area, via the chart's own
+    // coordinate mapping. Used both for the core label angles
+    // (pixel aspect ratio) and for pixel-exact label placement.
+    let (ax0, ay0) = chart.backend_coord(&(opts.limits.x_min, opts.limits.y_min));
+    let (ax1, ay1) = chart.backend_coord(&(opts.limits.x_max, opts.limits.y_max));
+    let axes_rect = (
+        ax0.min(ax1) as f64,
+        ay0.min(ay1) as f64,
+        ax0.max(ax1) as f64,
+        ay0.max(ay1) as f64,
+    );
+    let area_w = (ax1 - ax0).abs().max(1) as f64;
+    let area_h = (ay1 - ay0).abs().max(1) as f64;
+    let mut pending_labels: Vec<PendingLabel> = Vec::new();
 
     for trace in &traces {
-        let style = shape_style(&trace.style.color, trace.style.linewidth);
-        let pattern = dash_pattern(&trace.style.linestyle);
+        let has_style_override = opts
+            .overrides
+            .get(&trace.kind)
+            .is_some_and(|ov| ov.style.is_some());
+        let (eff_color, eff_linestyle, eff_linewidth) =
+            effective_trace_style(trace.kind, &trace.style, opts.theme, has_style_override);
+        let style = shape_style(&eff_color, eff_linewidth);
+        let pattern = dash_pattern(&eff_linestyle);
         for run in dash_runs(
             &trace_points(trace),
             &opts.limits,
@@ -531,22 +895,30 @@ where
 
         if opts.show_labels {
             let kind_property = trace.kind.property();
+            let unit_text = if opts.latex_units {
+                data.units.unit(kind_property).to_owned()
+            } else {
+                pretty_unit(data.units.unit(kind_property))
+            };
             for label in diagram::label_placements(
                 trace,
                 opts.diagram_type,
                 &opts.limits,
-                area_w as f64,
-                area_h as f64,
-                data.units.unit(kind_property),
+                area_w,
+                area_h,
+                &unit_text,
                 opts.latex_units,
             ) {
-                let text_style = TextStyle::from(("sans-serif", 13).into_font())
-                    .color(&BLACK)
-                    .transform(quantize_rotation(label.angle_deg));
-                let coord = (label.x, label.y);
-                chart
-                    .draw_series([Text::new(label.text.clone(), coord, text_style.clone())])
-                    .map_err(|e| RenderError::Drawing(format!("{e:?}")))?;
+                let (px, py) = chart.backend_coord(&(label.x, label.y));
+                pending_labels.push(PendingLabel {
+                    kind: trace.kind,
+                    x_px: px,
+                    y_px: py,
+                    // Core angle is mathematical (CCW, y up); screen
+                    // rotation is clockwise (y down): negate, fold.
+                    angle_deg: fold_angle(-label.angle_deg),
+                    text: reformat_label_text(&label.text),
+                });
             }
         }
     }
@@ -605,9 +977,11 @@ where
         }
     }
 
+    let visible_labels = filter_labels(pending_labels, axes_rect);
+
     root.present()
         .map_err(|e| RenderError::Drawing(format!("{e:?}")))?;
-    Ok(())
+    Ok(visible_labels)
 }
 
 fn branch_points(
@@ -621,14 +995,132 @@ fn branch_points(
     xs.into_iter().zip(ys).collect()
 }
 
-/// Render to an SVG string (native).
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn fmt_angle(angle_deg: f64) -> String {
+    let rounded = (angle_deg * 10.0).round() / 10.0;
+    if rounded == rounded.trunc() {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{rounded:.1}")
+    }
+}
+
+/// Inject the collected isoline labels into the generated SVG as
+/// free-angle `<text>` elements with a background-coloured halo
+/// (`paint-order="stroke"` knockout), on top of the plotters drawing.
+fn inject_svg_labels(svg: &mut String, labels: &[PendingLabel], theme: Theme) {
+    if labels.is_empty() {
+        return;
+    }
+    let fg = theme.foreground_css();
+    let bg = theme.background_css();
+    let mut elements = String::new();
+    for label in labels {
+        elements.push_str(&format!(
+            "<text x=\"{}\" y=\"{}\" transform=\"rotate({} {} {})\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"sans-serif\" font-size=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"3\" paint-order=\"stroke\" stroke-linejoin=\"round\">{}</text>\n",
+            label.x_px,
+            label.y_px,
+            fmt_angle(label.angle_deg),
+            label.x_px,
+            label.y_px,
+            LABEL_FONT_SIZE as u32,
+            fg,
+            bg,
+            xml_escape(&label.text),
+        ));
+    }
+    match svg.rfind("</svg>") {
+        Some(pos) => svg.insert_str(pos, &elements),
+        None => svg.push_str(&elements),
+    }
+}
+
+/// Render to an SVG string (native). Isoline labels are added as a
+/// post-pass with exact tangent rotation and knockout halo (see
+/// crate docs), which plotters' quarter-turn text cannot express.
 pub fn render_svg(data: &DiagramData, opts: &RenderOptions) -> Result<String> {
     let mut output = String::new();
-    {
+    let labels = {
         let backend = SVGBackend::with_string(&mut output, (opts.width, opts.height));
-        draw_diagram_generic(backend, data, opts)?;
-    }
+        draw_diagram_generic(backend, data, opts)?
+    };
+    inject_svg_labels(&mut output, &labels, opts.theme);
     Ok(output)
+}
+
+/// Draw collected isoline labels directly on a canvas with
+/// `save/translate/rotate/fillText` and a background-coloured halo
+/// rectangle behind each text (free angle, knockout effect).
+#[cfg(target_arch = "wasm32")]
+fn draw_labels_on_canvas(canvas_id: &str, labels: &[PendingLabel], theme: Theme) -> Result<()> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+    use wasm_bindgen::JsCast;
+    use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
+
+    let canvas_err = |msg: &str| RenderError::Canvas(msg.to_owned());
+    let window = web_sys::window().ok_or_else(|| canvas_err("no window"))?;
+    let document = window.document().ok_or_else(|| canvas_err("no document"))?;
+    let element = document
+        .get_element_by_id(canvas_id)
+        .ok_or_else(|| canvas_err(&format!("no canvas element with id '{canvas_id}'")))?;
+    let canvas: HtmlCanvasElement = element
+        .dyn_into()
+        .map_err(|_| canvas_err("element is not a canvas"))?;
+    let context_value = canvas
+        .get_context("2d")
+        .map_err(|_| canvas_err("could not create 2d context"))?
+        .ok_or_else(|| canvas_err("2d context unavailable"))?;
+    let ctx: CanvasRenderingContext2d = context_value
+        .dyn_into()
+        .map_err(|_| canvas_err("context is not a CanvasRenderingContext2d"))?;
+
+    ctx.set_font(&format!("{}px sans-serif", LABEL_FONT_SIZE as u32));
+    // Text is centred manually (see fill_text offset below) instead
+    // of set_text_align/set_text_baseline, whose signatures differ
+    // between web-sys versions (&str vs enum).
+
+    let bg_value = wasm_bindgen::JsValue::from_str(theme.background_css());
+    let fg_value = wasm_bindgen::JsValue::from_str(theme.foreground_css());
+    let pad = 3.0;
+    for label in labels {
+        ctx.save();
+        ctx.translate(label.x_px as f64, label.y_px as f64);
+        ctx.rotate(label.angle_deg.to_radians());
+        let text_width = ctx
+            .measure_text(&label.text)
+            .map(|metrics| metrics.width())
+            .unwrap_or_else(|_| label.text.chars().count() as f64 * LABEL_FONT_SIZE * 0.62);
+        ctx.set_fill_style(&bg_value);
+        ctx.fill_rect(
+            -text_width / 2.0 - pad,
+            -LABEL_FONT_SIZE / 2.0 - pad,
+            text_width + 2.0 * pad,
+            LABEL_FONT_SIZE + 2.0 * pad,
+        );
+        ctx.set_fill_style(&fg_value);
+        // Centre horizontally by measured width; vertically offset
+        // by ~cap-height/2 from the alphabetic baseline.
+        ctx.fill_text(&label.text, -text_width / 2.0, LABEL_FONT_SIZE * 0.35)
+            .map_err(|_| canvas_err("fillText failed"))?;
+        ctx.restore();
+    }
+    Ok(())
 }
 
 /// Render onto an HTML canvas by element id (wasm32 only, feature `wasm`).
@@ -637,5 +1129,105 @@ pub fn render_to_canvas(canvas_id: &str, data: &DiagramData, opts: &RenderOption
     use plotters_canvas::CanvasBackend;
     let backend = CanvasBackend::new(canvas_id)
         .ok_or_else(|| RenderError::Canvas(format!("no canvas element with id '{canvas_id}'")))?;
-    draw_diagram_generic(backend, data, opts)
+    let labels = draw_diagram_generic(backend, data, opts)?;
+    draw_labels_on_canvas(canvas_id, &labels, opts.theme)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pretty_unit_cleanup() {
+        assert_eq!(pretty_unit("m^3/kg"), "m³/kg");
+        assert_eq!(pretty_unit("m**3/kg"), "m³/kg");
+        assert_eq!(pretty_unit("m3/kg"), "m³/kg");
+        assert_eq!(pretty_unit("cm3/kg"), "cm³/kg");
+        assert_eq!(pretty_unit("J/kgK"), "J/(kg·K)");
+        assert_eq!(pretty_unit("kJ/kgK"), "kJ/(kg·K)");
+        assert_eq!(pretty_unit("MJ/kgK"), "MJ/(kg·K)");
+        assert_eq!(pretty_unit("J/kg/K"), "J/(kg·K)");
+        assert_eq!(pretty_unit("J/(kg*K)"), "J/(kg·K)");
+        assert_eq!(pretty_unit("bar"), "bar");
+        assert_eq!(pretty_unit("kJ/kg"), "kJ/kg");
+        assert_eq!(pretty_unit("°C"), "°C");
+    }
+
+    #[test]
+    fn isoval_formatting_by_magnitude() {
+        assert_eq!(format_isoval(606.36167302), "606.4");
+        assert_eq!(format_isoval(100.0), "100.0");
+        assert_eq!(format_isoval(0.3), "0.3");
+        assert_eq!(format_isoval(0.001364), "0.001364");
+        assert_eq!(format_isoval(-50.0), "-50.0");
+        assert_eq!(format_isoval(0.0), "0.0");
+        assert_eq!(format_isoval(12345.678), "12346");
+        assert_eq!(format_isoval(2.5), "2.5");
+        assert_eq!(format_isoval(1.0), "1.0");
+        assert_eq!(format_isoval(0.01017185), "0.01017");
+    }
+
+    #[test]
+    fn label_text_reformatting() {
+        assert_eq!(
+            reformat_label_text("606.36167302 J/(kg·K)"),
+            "606.4 J/(kg·K)"
+        );
+        assert_eq!(reformat_label_text("100.0 bar"), "100.0 bar");
+        assert_eq!(reformat_label_text("no number here"), "no number here");
+    }
+
+    #[test]
+    fn angle_folding_never_upside_down() {
+        assert_eq!(fold_angle(45.0), 45.0);
+        assert_eq!(fold_angle(135.0), -45.0);
+        assert_eq!(fold_angle(-135.0), 45.0);
+        assert_eq!(fold_angle(90.0), 90.0);
+        assert_eq!(fold_angle(-90.0), 90.0);
+        assert_eq!(fold_angle(270.0), 90.0);
+        assert_eq!(fold_angle(0.0), 0.0);
+    }
+
+    #[test]
+    fn theme_name_parsing() {
+        assert_eq!(Theme::from_name("dark"), Ok(Theme::Dark));
+        assert_eq!(Theme::from_name("light"), Ok(Theme::Light));
+        assert!(Theme::from_name("sepia").is_err());
+        assert_eq!(Theme::default(), Theme::Dark);
+        assert_eq!(Theme::Dark.background_css(), "#000000");
+        assert_eq!(Theme::Dark.foreground_css(), "#FFFFFF");
+        assert_eq!(Theme::Light.background_css(), "#FFFFFF");
+    }
+
+    #[test]
+    fn dark_palette_hierarchy() {
+        use fluprodia_core::property::LineStyle;
+        let base = LineStyle {
+            linestyle: "--".to_owned(),
+            color: "#363636".to_owned(),
+            linewidth: 0.5,
+        };
+        // Entropy: bright solid network.
+        let (c, l, _) = effective_trace_style(IsolineKind::Entropy, &base, Theme::Dark, false);
+        assert_eq!((c.as_str(), l.as_str()), ("#FFFFFF", "-"));
+        // T/p/h: mid-grey dashed.
+        for kind in [
+            IsolineKind::Temperature,
+            IsolineKind::Pressure,
+            IsolineKind::Enthalpy,
+        ] {
+            let (c, l, _) = effective_trace_style(kind, &base, Theme::Dark, false);
+            assert_eq!((c.as_str(), l.as_str()), ("#9A9A9A", "--"), "kind {kind:?}");
+        }
+        // Volume: dimmer dotted; quality: light-grey solid.
+        let (c, l, _) = effective_trace_style(IsolineKind::Volume, &base, Theme::Dark, false);
+        assert_eq!((c.as_str(), l.as_str()), ("#767676", ":"));
+        let (c, l, _) = effective_trace_style(IsolineKind::Quality, &base, Theme::Dark, false);
+        assert_eq!((c.as_str(), l.as_str()), ("#D8D8D8", "-"));
+        // Explicit override wins; light theme keeps core defaults.
+        let (c, l, _) = effective_trace_style(IsolineKind::Entropy, &base, Theme::Dark, true);
+        assert_eq!((c.as_str(), l.as_str()), ("#363636", "--"));
+        let (c, l, _) = effective_trace_style(IsolineKind::Entropy, &base, Theme::Light, false);
+        assert_eq!((c.as_str(), l.as_str()), ("#363636", "--"));
+    }
 }

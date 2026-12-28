@@ -23,6 +23,20 @@ plotters = { version = "0.3", default-features = false, features = ["svg_backend
 #   Justification: the standard companion crate of plotters for browsers;
 #   only built for wasm32 so native builds never pull web-sys.
 plotters-canvas = "0.3"
+# web-sys + wasm-bindgen (wasm32 only): direct CanvasRenderingContext2d
+# access for the free-angle isoline label pass in `render_to_canvas`
+# (save/translate/rotate/fillText with a background-coloured halo),
+# which plotters' quarter-turn text cannot express.
+#   Justification: plotters-canvas already pulls both crates into the
+#   WASM graph, so the binary-size impact is negligible.
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "HtmlCanvasElement",
+    "CanvasRenderingContext2d",
+    "TextMetrics",
+] }
+wasm-bindgen = "0.2"
 
 [features]
 default = []

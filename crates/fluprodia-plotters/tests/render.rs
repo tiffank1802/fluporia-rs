@@ -7,7 +7,7 @@ use fluprodia_core::diagram::{AxisLimits, TraceOverride};
 use fluprodia_core::model::FullState;
 use fluprodia_core::precomputed::PrecomputedBackend;
 use fluprodia_core::property::{DiagramType, IsolineKind};
-use fluprodia_plotters::{render_svg, CycleOverlay, RenderOptions};
+use fluprodia_plotters::{render_svg, CycleOverlay, RenderOptions, Theme};
 
 fn r290_data() -> fluprodia_core::DiagramData {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/r290_isolines.json");
@@ -53,7 +53,7 @@ fn renders_ts_svg() {
         },
     );
     let svg = render_svg(&data, &opts).expect("Ts svg renders");
-    assert!(svg.contains("s in J/kgK"), "x label missing");
+    assert!(svg.contains("s in J/(kg·K)"), "x label missing");
     assert!(svg.contains("T in °C"), "y label missing");
 }
 
@@ -136,4 +136,113 @@ fn trace_override_limits_plotted_values() {
     };
     let svg = render_svg(&data, &opts).expect("override svg renders");
     assert!(svg.contains("<svg"));
+}
+
+fn logph_opts() -> RenderOptions {
+    RenderOptions::new(
+        DiagramType::LogPh,
+        AxisLimits {
+            x_min: 0.0,
+            x_max: 800.0,
+            y_min: 0.1,
+            y_max: 100.0,
+        },
+    )
+}
+
+#[test]
+fn dark_theme_is_default_and_has_no_grid() {
+    let data = r290_data();
+    let opts = logph_opts();
+    assert_eq!(opts.theme, Theme::Dark);
+    assert!(!opts.grid);
+    let svg = render_svg(&data, &opts).expect("svg renders");
+    assert!(svg.contains("#000000"), "black background missing");
+    assert!(svg.contains("#FFFFFF"), "white frame/labels missing");
+    // No major/light grid lines: plotters writes them with an
+    // opacity attribute (0.35 for our bold grid style).
+    assert!(
+        !svg.contains("opacity=\"0.35\""),
+        "grid lines present despite grid=false"
+    );
+}
+
+#[test]
+fn light_theme_with_grid_restores_white_bg_and_grid() {
+    let data = r290_data();
+    let opts = RenderOptions {
+        theme: Theme::Light,
+        grid: true,
+        ..logph_opts()
+    };
+    let svg = render_svg(&data, &opts).expect("svg renders");
+    assert!(svg.contains("#FFFFFF"), "white background missing");
+    assert!(
+        svg.contains("opacity=\"0.35\""),
+        "grid lines missing despite grid=true"
+    );
+}
+
+#[test]
+fn labels_use_free_angle_and_halo() {
+    let data = r290_data();
+    let svg = render_svg(&data, &logph_opts()).expect("svg renders");
+    assert!(svg.contains("paint-order=\"stroke\""), "label halo missing");
+    assert!(
+        svg.contains("text-anchor=\"middle\""),
+        "label anchor missing"
+    );
+    // At least one label must be rotated by a non-quarter-turn angle.
+    let mut saw_non_quarter = false;
+    for (start, _) in svg.match_indices("rotate(") {
+        let rest = &svg[start + "rotate(".len()..];
+        let number: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
+            .collect();
+        if let Ok(angle) = number.parse::<f64>() {
+            let quarter = (angle / 90.0).round() * 90.0;
+            if (angle - quarter).abs() > 0.05 {
+                saw_non_quarter = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_non_quarter, "no free-angle label rotation found");
+    // Entropy labels (pretty unit) must survive collision filtering.
+    assert!(
+        svg.contains("J/(kg·K)"),
+        "entropy isoline labels missing after filtering"
+    );
+}
+
+#[test]
+fn labels_can_be_hidden() {
+    let data = r290_data();
+    let opts = RenderOptions {
+        show_labels: false,
+        ..logph_opts()
+    };
+    let svg = render_svg(&data, &opts).expect("svg renders");
+    assert!(
+        !svg.contains("paint-order=\"stroke\""),
+        "labels present despite show_labels=false"
+    );
+}
+
+#[test]
+fn plogv_axis_uses_pretty_volume_unit() {
+    let data = r290_data();
+    let opts = RenderOptions::new(
+        DiagramType::PlogV,
+        AxisLimits {
+            x_min: 0.001,
+            x_max: 10.0,
+            y_min: 0.001,
+            y_max: 50.0,
+        },
+    );
+    let svg = render_svg(&data, &opts).expect("svg renders");
+    assert!(svg.contains("vol in m³/kg"), "pretty volume unit missing");
+    assert!(!svg.contains("m^3/kg"), "raw ASCII unit leaked into label");
 }

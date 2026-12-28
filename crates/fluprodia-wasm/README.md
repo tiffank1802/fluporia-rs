@@ -71,6 +71,8 @@ diagram.drawToCanvas("chart", {
   show_labels: true,              // default true
   show_saturation: true,          // default true
   latex_units: false,             // default false (plotters prints LaTeX literally)
+  theme: "dark",                  // "dark" (default, black reference style) | "light"
+  grid: false,                     // default false (no grid lines)
   cycle: {                        // optional, SI points in cycle order
     closed: true,
     color: "#d62728",

@@ -23,6 +23,8 @@
 //!   x_min: 0, x_max: 800,           // display units (kJ/kg here)
 //!   y_min: 0.1, y_max: 100,         // bar
 //!   title: "R290 log(p)-h",
+//!   theme: "dark",                 // "dark" (default) | "light"
+//!   grid: false,                   // default false
 //! });
 //! ```
 //!
@@ -169,6 +171,11 @@ pub struct JsRenderOptions {
     pub latex_units: Option<bool>,
     /// Optional thermodynamic cycle overlay (SI points).
     pub cycle: Option<JsCycle>,
+    /// Colour theme: `"dark"` (default, black reference style) or
+    /// `"light"` (white background).
+    pub theme: Option<String>,
+    /// Draw grid lines. Default false.
+    pub grid: Option<bool>,
 }
 
 impl JsRenderOptions {
@@ -200,6 +207,12 @@ impl JsRenderOptions {
         }
         if let Some(cycle) = &self.cycle {
             opts = opts.with_cycle(cycle.to_overlay());
+        }
+        if let Some(theme) = &self.theme {
+            opts.theme = fluprodia_plotters::Theme::from_name(theme)?;
+        }
+        if let Some(v) = self.grid {
+            opts.grid = v;
         }
         Ok(opts)
     }
@@ -499,9 +512,12 @@ mod tests {
         assert_eq!(ro.diagram_type, DiagramType::LogPh);
         assert_eq!((ro.width, ro.height), (960, 600));
         assert!(ro.show_labels && ro.show_saturation && !ro.latex_units);
+        assert_eq!(ro.theme, fluprodia_plotters::Theme::Dark);
+        assert!(!ro.grid);
 
         let opts = JsRenderOptions::from_json_value(serde_json::json!({
             "diagramType": "Ts", "xMax": 5.0, "showLabels": false,
+            "theme": "light", "grid": true,
             "cycle": {"points": [{"p": 1.0e5, "T": 300.0, "h": 4.0e5}], "closed": false},
         }))
         .unwrap();
@@ -509,6 +525,8 @@ mod tests {
         assert_eq!(ro.diagram_type, DiagramType::Ts);
         assert_eq!(ro.limits.x_max, 5.0);
         assert!(!ro.show_labels);
+        assert_eq!(ro.theme, fluprodia_plotters::Theme::Light);
+        assert!(ro.grid);
         let cycle = ro.cycle.expect("cycle converted");
         assert!(!cycle.closed);
         assert_eq!(cycle.points[0].state.temperature, 300.0);
