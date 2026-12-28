@@ -66,7 +66,7 @@ async function main() {
 main().catch((e) => {
   errorEl.textContent =
     `${e}\n\nHint: build the wasm package first\n` +
-    `  wasm-pack build crates/fluprodia-wasm --target web --out-dir pkg\n` +
+    `  wasm-pack build crates/fluprodia-wasm --target web --out-dir ../../pkg\n` +
     `and serve the repository root (ES modules need http://, not file://):\n` +
     `  python3 -m http.server`;
 });

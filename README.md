@@ -29,7 +29,7 @@ a future pure-Rust EOS can plug in behind the same trait.
 ```sh
 cargo test --workspace                 # core parity + plotters SVG + wasm pure-logic tests
 cargo check -p fluprodia-core --target wasm32-unknown-unknown
-wasm-pack build crates/fluprodia-wasm --target web --out-dir pkg
+wasm-pack build crates/fluprodia-wasm --target web --out-dir ../../pkg
 python3 -m http.server 8000
 ```
 

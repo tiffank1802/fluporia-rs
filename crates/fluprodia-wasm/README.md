@@ -10,12 +10,12 @@ this crate loads that JSON, projects/clips it with the exact
 ## Build
 
 ```sh
-# JavaScript glue + .wasm + .d.ts in pkg/
 wasm-pack build crates/fluprodia-wasm --target web --out-dir ../../pkg
-
-# or, from this directory:
-wasm-pack build --target web
 ```
+
+This produces the JavaScript glue, `.wasm` and `.d.ts` in the
+repository-root `pkg/`. Note: `--out-dir` is relative to the crate
+directory when a crate path is given, hence `../../pkg`.
 
 Without `wasm-pack`, a plain release build also works (bare `.wasm`,
 no JS glue):
