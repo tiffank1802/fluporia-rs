@@ -26,11 +26,15 @@ cargo build -p fluprodia-wasm --target wasm32-unknown-unknown --release
 
 ## Run the example
 
+From the repository root, after the build above:
+
 ```sh
-# from the repository root, after the build above:
 python3 -m http.server 8000
-# open http://localhost:8000/examples/web/
 ```
+
+Then open http://localhost:8000/examples/web/ in your browser. (Do
+not append `# ...` comments when pasting into an interactive zsh:
+interactive zsh does not treat `#` as a comment by default.)
 
 ## JavaScript / TypeScript API
 

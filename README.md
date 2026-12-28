@@ -30,8 +30,16 @@ a future pure-Rust EOS can plug in behind the same trait.
 cargo test --workspace                 # core parity + plotters SVG + wasm pure-logic tests
 cargo check -p fluprodia-core --target wasm32-unknown-unknown
 wasm-pack build crates/fluprodia-wasm --target web --out-dir pkg
-python3 -m http.server                 # then open /examples/web/
+python3 -m http.server 8000
 ```
+
+Then open http://localhost:8000/examples/web/ in your browser (the
+server keeps running in its terminal; Ctrl-C stops it). `wasm-pack`
+is not a cargo plugin: install it separately first, e.g.
+`brew install wasm-pack` on macOS, `npm install -g wasm-pack`, or
+`cargo install wasm-pack`. Note: do not append `# ...` comments to
+these commands when pasting into an interactive zsh — interactive
+zsh does not treat `#` as a comment by default.
 
 Rust example (native SVG):
 
