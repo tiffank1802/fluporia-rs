@@ -1,0 +1,30 @@
+[package]
+name = "fluprodia-plotters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Render fluprodia-core diagrams with the plotters crate (native SVG, WASM canvas)."
+
+[dependencies]
+fluprodia-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+# plotters: mature pure-Rust plotting library.
+#   Justification: provides SVG backend (native) and a generic drawing
+#   backend reused by plotters-canvas on WASM. Only the `svg` feature is
+#   enabled by default to avoid pulling image/font system backends into
+#   the WASM build; that keeps the native dependency tree small.
+plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series", "point_series"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# plotters-canvas: plotters backend over an HTML canvas element.
+#   Justification: the standard companion crate of plotters for browsers;
+#   only built for wasm32 so native builds never pull web-sys.
+plotters-canvas = "0.3"
+
+[features]
+default = []
+# Expose `render_to_canvas` (requires a wasm32 target at call sites).
+wasm = []

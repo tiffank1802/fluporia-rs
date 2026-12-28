@@ -1,0 +1,27 @@
+[package]
+name = "fluprodia-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Browser bindings (wasm-bindgen) for fluprodia: load Python-generated diagram JSON and draw it on a canvas. No Pyodide."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fluprodia-core.workspace = true
+fluprodia-plotters = { path = "../fluprodia-plotters", features = ["wasm"] }
+# wasm-bindgen: standard Rust<->JS bindings, pure Rust + wasm32 target.
+#   Impact: adds the wasm-bindgen runtime/glue to the wasm module; this is
+#   the usual entry-point cost for any browser Rust library.
+wasm-bindgen = "0.2"
+# serde-wasm-bindgen: convert serde structures to/from JsValue without an
+#   intermediate JSON string round-trip in most code paths.
+serde-wasm-bindgen = "0.6"
+serde.workspace = true
+serde_json.workspace = true
+# console_error_panic_hook: readable panic messages in the browser console
+#   during development. Small, wasm-only in practice.
+console_error_panic_hook = "0.1"

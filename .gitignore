@@ -1,0 +1,4 @@
+/target
+/pkg
+crates/fluprodia-wasm/pkg
+/Cargo.lock

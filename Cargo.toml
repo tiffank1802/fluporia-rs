@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fluprodia-core",
+    "crates/fluprodia-plotters",
+    "crates/fluprodia-wasm",
+    "crates/fluprodia-dev-parity",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.77"
+license = "MIT"
+version = "0.1.0"
+authors = ["fluporia-rs contributors"]
+
+[workspace.dependencies]
+fluprodia-core = { path = "crates/fluprodia-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[workspace.lints.clippy]
+# Keep the port reviewable; warnings are treated as errors in CI scripts,
+# not via lints here (local older/newer clippy versions differ too much).
+all = "warn"
+
+[profile.release]
+# Keep the WASM binary reasonably small by default.
+lto = true
+codegen-units = 1

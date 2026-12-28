@@ -1,0 +1,27 @@
+[package]
+name = "fluprodia-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust core of fluprodia: fluid-property diagram data (saturation, isolines, units), WASM-ready with no FFI."
+
+[dependencies]
+# serde/serde_json: (de)serialise fixtures and fluprodia Python JSON exports.
+#   Justification: de-facto standard, pure Rust, compiles for
+#   wasm32-unknown-unknown; serde_json is the largest core dependency
+#   (~few hundred KB in a release WASM build, no_std-friendly paths unused).
+serde.workspace = true
+serde_json.workspace = true
+# thiserror: typed errors without hand-written Display/Error boilerplate.
+#   Tiny proc-macro crate, pure Rust, negligible WASM impact.
+thiserror.workspace = true
+
+[features]
+default = []
+# No thermodynamic EOS ships in the core yet (see README "Backend
+# thermodynamique"): values come from a `FluidPropertyBackend`
+# implementation. The feature below is reserved for a future pure-Rust
+# IAPWS backend and currently does not pull any dependency.
+pure-rust-backend = []

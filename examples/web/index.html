@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fluprodia-wasm example — R290</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem; color: #222; }
+  canvas { border: 1px solid #bbb; max-width: 100%; height: auto; }
+  #status { margin-top: 0.5rem; color: #555; }
+  #error { color: #b00020; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>fluprodia-wasm example (R290, precomputed Python data)</h1>
+
+<label for="diagram-type">Diagram:</label>
+<select id="diagram-type">
+  <option value="logph" selected>log(p)-h</option>
+  <option value="Ts">T-s</option>
+  <option value="hs">h-s</option>
+  <option value="Th">T-h</option>
+  <option value="plogv">p-log(v)</option>
+</select>
+
+<p><canvas id="chart" width="960" height="600"></canvas></p>
+<p id="status">loading…</p>
+<p id="error"></p>
+
+<script type="module">
+// Axis presets in the fixture's display units
+// (p = bar, T = °C, h = kJ/kg, s = J/kgK, vol = m^3/kg).
+const PRESETS = {
+  logph: { diagram_type: "logph", x_min: 0,     x_max: 800,  y_min: 0.1,   y_max: 100 },
+  Ts:    { diagram_type: "Ts",    x_min: -1500, x_max: 8500, y_min: -190,  y_max: 100 },
+  hs:    { diagram_type: "hs",    x_min: -1500, x_max: 8500, y_min: -200,  y_max: 1500 },
+  Th:    { diagram_type: "Th",    x_min: -200,  x_max: 1500, y_min: -190,  y_max: 100 },
+  plogv: { diagram_type: "plogv", x_min: 0.001, x_max: 10,   y_min: 0.001, y_max: 50 },
+};
+
+const statusEl = document.getElementById("status");
+const errorEl = document.getElementById("error");
+
+async function main() {
+  // wasm-pack output:  wasm-pack build crates/fluprodia-wasm \
+  //                      --target web --out-dir ../../pkg
+  const wasm = await import("../../pkg/fluprodia_wasm.js");
+  await wasm.default();
+
+  const res = await fetch("../../fixtures/r290_isolines.json");
+  if (!res.ok) throw new Error(`fixture fetch failed: HTTP ${res.status}`);
+  const diagram = new wasm.FluprodiaDiagram(await res.text());
+
+  const counts = diagram.isolineCounts();
+  statusEl.textContent =
+    `${diagram.fluid()} (${diagram.backendName()}), units ${JSON.stringify(diagram.units())}, ` +
+    `isolines: ${Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(", ")}`;
+
+  const draw = () => {
+    const type = document.getElementById("diagram-type").value;
+    diagram.drawToCanvas("chart", { ...PRESETS[type], title: `R290 ${type}` });
+  };
+  document.getElementById("diagram-type").addEventListener("change", draw);
+  draw();
+}
+
+main().catch((e) => {
+  errorEl.textContent =
+    `${e}\n\nHint: build the wasm package first\n` +
+    `  wasm-pack build crates/fluprodia-wasm --target web --out-dir pkg\n` +
+    `and serve the repository root (ES modules need http://, not file://):\n` +
+    `  python3 -m http.server`;
+});
+</script>
+</body>
+</html>
